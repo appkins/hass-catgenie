@@ -1,14 +1,26 @@
-![logo](https://github.com/appkins/hass-catgenie/blob/main/img/logo.png)
+# CatGenie A.I. for Home Assistant
 
-A Home Assistant custom Integration for Cat Genie litter box devices.
+![logo](https://raw.githubusercontent.com/appkins/hass-catgenie/main/img/logo.png)
 
-# Installation:
+A Home Assistant custom integration for CatGenie A.I. self-washing litter boxes.
 
-The easiest way, if you are using [HACS](https://hacs.xyz/), is to install LocalTuya through HACS.
+## Installation
 
-For manual installation, copy the localtuya folder and all of its contents into your Home Assistant's custom_components folder. This folder is usually inside your `/config` folder. If you are running Hass.io, use SAMBA to copy the folder over. If you are running Home Assistant Supervised, the custom_components folder might be located at `/usr/share/hassio/homeassistant`. You may need to create the `custom_components` folder and then copy the localtuya folder and all of its contents into it.
+### HACS
 
+1. In [HACS](https://hacs.xyz/), open the menu and choose **Custom repositories**.
+2. Add `https://github.com/appkins/hass-catgenie` with the type **Integration**.
+3. Install **CatGenie A.I. by Petnovations** and restart Home Assistant.
 
-# Usage:
+New releases then show up as updates in Home Assistant.
 
-You must obtain a refresh token to use this integration.
+### Manual
+
+Copy the `custom_components/petnovations` folder into the `custom_components`
+folder of your Home Assistant configuration and restart Home Assistant.
+
+## Setup
+
+Go to **Settings > Devices & services > Add integration** and pick **CatGenie**.
+Log in with the phone number of your CatGenie account and the code sent to it by
+SMS. Alternatively, enter a refresh token captured from the app.

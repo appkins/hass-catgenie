@@ -1,0 +1,47 @@
+name: Release
+
+# Publishes a GitHub release for every version tag (pushed by `tbump`).
+# HACS only offers versions that exist as GitHub releases; a bare tag is not
+# enough.
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install test dependencies
+        run: python -m pip install pytest-homeassistant-custom-component
+      - name: Run tests
+        run: python -m pytest tests
+
+  release:
+    name: Publish release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the tag matches the manifest version
+        run: |
+          version="$(jq -r .version custom_components/petnovations/manifest.json)"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match manifest version ${version}"
+            exit 1
+          fi
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${GITHUB_REF_NAME}"
+          --title "${GITHUB_REF_NAME}"
+          --generate-notes
+          --verify-tag
