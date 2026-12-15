@@ -1,5 +1,6 @@
 """Constants for integration_blueprint."""
 
+from datetime import timedelta
 from logging import Logger, getLogger
 from typing import Final
 
@@ -13,6 +14,25 @@ ENDPOINT_REFRESH: Final[str] = "/facade/v1/mobile-user/refreshToken/v2"
 # The "facade" service signs x-render-t relative to its /facade/v1/ base URL, so
 # the signing path omits that prefix (verified against captured app traffic).
 ENDPOINT_REFRESH_SIGN_PATH: Final[str] = "mobile-user/refreshToken/v2"
+
+# Access tokens live 30 minutes; renew this long before the server-reported
+# expiry so a request is never sent with a token that expires in flight.
+TOKEN_REFRESH_MARGIN: Final[timedelta] = timedelta(seconds=60)
+# Pause before re-trying a refresh the backend explicitly rejected, so one stray
+# rejection cannot force the user through the SMS login again.
+REFRESH_REJECT_RETRY_DELAY: Final[float] = 3.0
+
+# Polling cadence. The cloud can refuse a client for a while, answering every
+# request with a gateway ``403 Forbidden`` although its credentials are valid.
+# Polling the device and the notification feed every 30 s (~5,800 requests/day)
+# got this integration refused about 21 hours (~5,000 requests) after each
+# login, which points at a request budget, so stay well below that volume. For
+# comparison the app polls the feed every 5 minutes.
+SCAN_INTERVAL_ACTIVE: Final[timedelta] = timedelta(seconds=30)  # cycle running
+SCAN_INTERVAL_IDLE: Final[timedelta] = timedelta(seconds=60)
+NOTIFICATION_INTERVAL: Final[timedelta] = timedelta(minutes=2)
+# How often to probe while the cloud is refusing requests (403).
+LOCKOUT_RETRY_INTERVAL: Final[timedelta] = timedelta(minutes=5)
 
 # Config entry keys
 CONF_SECRET: Final[str] = "secret"

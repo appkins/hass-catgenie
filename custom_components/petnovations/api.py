@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
+import time
 from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
-import async_timeout
 
-from .const import ENDPOINT_REFRESH, ENDPOINT_REFRESH_SIGN_PATH, HOST, LOGGER
+from .const import (
+    ENDPOINT_REFRESH,
+    ENDPOINT_REFRESH_SIGN_PATH,
+    HOST,
+    LOGGER,
+    REFRESH_REJECT_RETRY_DELAY,
+    TOKEN_REFRESH_MARGIN,
+)
 from .data import GenerateLoginCodeRequest, LoginRequest, LoginResponse
 from .signing import build_phone_token, deobfuscate_secret, generate_signature_headers
 
@@ -60,16 +68,41 @@ class CatGenieApiClientCommunicationError(
 class CatGenieApiClientAuthenticationError(
     CatGenieApiClientError,
 ):
-    """Exception to indicate an authentication error."""
+    """The credentials were rejected; the user has to log in again.
+
+    Raised only when the backend turns down the refresh token itself (or a login
+    code). A ``401``/``403`` on an ordinary API call never means this: refresh
+    tokens are valid for years and are not rotated.
+    """
+
+
+class CatGenieApiClientForbiddenError(
+    CatGenieApiClientError,
+):
+    """The API refused a request although the credentials are valid (403).
+
+    The gateway does this for a while to a client it has stopped serving. It
+    clears on its own, so callers should back off and retry, not re-authenticate.
+    """
+
+
+class _AccessTokenRejectedError(CatGenieApiClientError):
+    """The API answered 401: the access token expired or is no longer accepted."""
 
 
 def _verify_response_or_raise(response: aiohttp.ClientResponse) -> None:
-    """Verify that the response is valid."""
-    if response.status in (401, 403):
-        msg = "Invalid credentials"
-        raise CatGenieApiClientAuthenticationError(
-            msg,
-        )
+    """Raise the matching client error for an unsuccessful API response.
+
+    The gateway answers ``401 {"message": "Unauthorized"}`` for an expired or
+    invalid access token and ``403 {"message": "Forbidden"}`` when it refuses the
+    request whatever the token. Neither says anything about the refresh token.
+    """
+    if response.status == 401:
+        msg = "Access token rejected by the API (401)"
+        raise _AccessTokenRejectedError(msg)
+    if response.status == 403:
+        msg = "Request refused by the API (403 Forbidden)"
+        raise CatGenieApiClientForbiddenError(msg)
     response.raise_for_status()
 
 
@@ -104,9 +137,19 @@ class CatGenieApiClient:
         self._refresh_token = refresh_token
         self._secret = secret
         self._new_secret: str | None = None
-        self._access_token = None
+        self._access_token: str | None = None
         self._session = session
         self._token_expiration = datetime.now(UTC)
+        # Serializes token renewal so concurrent callers share one refresh.
+        self._refresh_lock = asyncio.Lock()
+        self._request_count = 0
+        self._started = time.monotonic()
+
+    @property
+    def request_stats(self) -> str:
+        """Describe the request volume of this client, for diagnostics."""
+        hours = (time.monotonic() - self._started) / 3600
+        return f"{self._request_count} requests sent in the last {hours:.1f} h"
 
     def _check_secret_rotation(self, response: aiohttp.ClientResponse) -> None:
         """Update the signing secret if the server sent a rotated one."""
@@ -263,14 +306,10 @@ class CatGenieApiClient:
         )
 
     def _is_token_expired(self) -> bool:
-        """Check if the token is expired."""
+        """Return True if there is no access token or it is about to expire."""
         if self._access_token is None:
             return True
-        return self._token_expiration <= datetime.now(UTC)
-
-    def has_access_token(self) -> bool:
-        """Check if the token is expired."""
-        return self._access_token is not None
+        return self._token_expiration - TOKEN_REFRESH_MARGIN <= datetime.now(UTC)
 
     @property
     def headers(self) -> dict[str, str]:
@@ -320,7 +359,7 @@ class CatGenieApiClient:
         params = {"countryCode": country_code, "phone": phone}
         headers = self._enc_only_headers(aiohttp.hdrs.METH_GET, path, params=params)
         try:
-            async with async_timeout.timeout(10):
+            async with asyncio.timeout(10):
                 response = await self._session.get(
                     url=path,
                     params=params,
@@ -347,7 +386,7 @@ class CatGenieApiClient:
         body = GenerateLoginCodeRequest(str1=build_phone_token(phone)).to_body()
         headers = self._enc_only_headers(aiohttp.hdrs.METH_POST, path, data=body)
         try:
-            async with async_timeout.timeout(10):
+            async with asyncio.timeout(10):
                 response = await self._session.post(
                     url=path,
                     json=body,
@@ -375,7 +414,7 @@ class CatGenieApiClient:
         body = LoginRequest(str1=build_phone_token(phone), code=code).to_body()
         headers = self._signature_headers(aiohttp.hdrs.METH_POST, path, data=body)
         try:
-            async with async_timeout.timeout(10):
+            async with asyncio.timeout(10):
                 response = await self._session.post(
                     url=path,
                     json=body,
@@ -397,48 +436,91 @@ class CatGenieApiClient:
             raise CatGenieApiClientCommunicationError(msg) from exception
 
     async def async_refresh_token(self) -> None:
-        """Obtain a valid access token."""
-        if self._access_token is not None:
-            self._access_token = None
+        """Obtain a new access token from the refresh token."""
+        async with self._refresh_lock:
+            await self._async_refresh_token()
 
-        body = {"refreshToken": self._refresh_token}
+    async def _async_ensure_access_token(self, rejected: str | None = None) -> None:
+        """Hold a usable access token, renewing it when needed.
 
+        ``rejected`` is a token the API just answered ``401`` for. It is replaced
+        even if its expiry time has not passed, unless a concurrent caller
+        already replaced it while this one waited for the lock.
+        """
+        async with self._refresh_lock:
+            if self._access_token != rejected and not self._is_token_expired():
+                return
+            await self._async_refresh_token()
+
+    async def _async_refresh_token(self) -> None:
+        """Exchange the refresh token for an access token (lock must be held).
+
+        The current access token is kept until its replacement arrives, so a
+        failed or slow refresh never leaves requests going out unauthenticated.
+        """
         try:
-            async with async_timeout.timeout(10):
-                response = await self._session.post(
-                    url=ENDPOINT_REFRESH,
-                    json=body,
-                    headers={
-                        **self.headers,
-                        # The facade service signs relative to its /facade/v1/
-                        # base, so x-render-t omits that prefix.
-                        **self._signature_headers(
-                            aiohttp.hdrs.METH_POST,
-                            ENDPOINT_REFRESH_SIGN_PATH,
-                            data=body,
-                        ),
-                    },
-                )
-                _verify_response_or_raise(response)
-
-                data = await _decode_json(response)
-
-                expiration = data["expiration"]
-                access_token = data["token"]
-
-                self._access_token = access_token
-
-                self._token_expiration = datetime.fromtimestamp(
-                    float(int(expiration) / 1000),
-                    UTC,
-                )
-        except CatGenieApiClientAuthenticationError:
+            try:
+                data = await self._async_request_token()
+            except CatGenieApiClientAuthenticationError as exception:
+                # Re-authenticating costs the user an SMS login, so ask once
+                # more before concluding the refresh token really is dead.
+                LOGGER.debug("%s; confirming before giving up", exception)
+                await asyncio.sleep(REFRESH_REJECT_RETRY_DELAY)
+                data = await self._async_request_token()
+            self._access_token = data["token"]
+            self._token_expiration = datetime.fromtimestamp(
+                int(data["expiration"]) / 1000,
+                UTC,
+            )
+        except CatGenieApiClientError:
             raise
+        except TimeoutError as exception:
+            msg = f"Timeout refreshing token - {exception}"
+            raise CatGenieApiClientCommunicationError(msg) from exception
+        except (aiohttp.ClientError, socket.gaierror) as exception:
+            msg = f"Error refreshing token - {exception}"
+            raise CatGenieApiClientCommunicationError(msg) from exception
         except Exception as exception:  # pylint: disable=broad-except
             msg = f"Error refreshing token - {exception}"
-            raise CatGenieApiClientError(
-                msg,
-            ) from exception
+            raise CatGenieApiClientError(msg) from exception
+
+    async def _async_request_token(self) -> dict[str, Any]:
+        """POST the refresh token and return the decoded token response."""
+        body = {"refreshToken": self._refresh_token}
+        self._request_count += 1
+        async with asyncio.timeout(10):
+            response = await self._session.post(
+                url=ENDPOINT_REFRESH,
+                json=body,
+                # Like the app, send no Authorization header here: an expired
+                # access token must not get the refresh request itself rejected.
+                # The facade service signs relative to its /facade/v1/ base, so
+                # x-render-t omits that prefix.
+                headers=self._signature_headers(
+                    aiohttp.hdrs.METH_POST,
+                    ENDPOINT_REFRESH_SIGN_PATH,
+                    data=body,
+                ),
+            )
+            if response.status in (401, 403):
+                payload = await _decode_json(response)
+                code = payload.get("code") if isinstance(payload, dict) else None
+                # The backend rejects a bad refresh token with
+                # 403 {"code": "TOKEN_NOT_VALID", ...}. A bare gateway error
+                # ({"message": "Forbidden"}) is not about the refresh token.
+                if isinstance(code, str) and "TOKEN" in code.upper():
+                    msg = f"Refresh token rejected ({response.status} {code})"
+                    raise CatGenieApiClientAuthenticationError(msg)
+                detail = f"{response.status} {code}" if code else response.status
+                msg = f"Token refresh refused by the API ({detail})"
+                raise CatGenieApiClientForbiddenError(msg)
+            response.raise_for_status()
+            data = await _decode_json(response)
+
+        if not isinstance(data, dict) or not {"token", "expiration"} <= data.keys():
+            msg = "Unexpected token refresh response"
+            raise CatGenieApiClientError(msg)
+        return data
 
     async def _api_wrapper_inner(
         self,
@@ -456,7 +538,8 @@ class CatGenieApiClient:
         if headers is not None:
             real_headers.update(headers)
 
-        async with async_timeout.timeout(10):
+        self._request_count += 1
+        async with asyncio.timeout(10):
             response = await self._session.request(
                 method=method,
                 url=url,
@@ -476,21 +559,11 @@ class CatGenieApiClient:
         params: dict[Any, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> Any:
-        """Get information from the API."""
-        if self._is_token_expired():
-            await self.async_refresh_token()
-
+        """Call an authenticated endpoint, renewing the access token as needed."""
         try:
-            return await self._api_wrapper_inner(
-                method=method,
-                url=url,
-                data=data,
-                params=params,
-                headers=headers,
-            )
-        except CatGenieApiClientAuthenticationError:
+            await self._async_ensure_access_token()
+            token = self._access_token
             try:
-                await self.async_refresh_token()
                 return await self._api_wrapper_inner(
                     method=method,
                     url=url,
@@ -498,13 +571,24 @@ class CatGenieApiClient:
                     params=params,
                     headers=headers,
                 )
-            except CatGenieApiClientAuthenticationError:
-                raise
-            except Exception as exception:  # pylint: disable=broad-except
-                msg = f"Something really wrong happened! - {exception}"
-                raise CatGenieApiClientError(
-                    msg,
-                ) from exception
+            except _AccessTokenRejectedError:
+                # Expired or revoked early: renew it and retry once, as the
+                # app does.
+                await self._async_ensure_access_token(rejected=token)
+                return await self._api_wrapper_inner(
+                    method=method,
+                    url=url,
+                    data=data,
+                    params=params,
+                    headers=headers,
+                )
+        except _AccessTokenRejectedError as exception:
+            # The API turned down a token it issued a moment ago. The refresh
+            # token evidently still works, so this is no reason to log in again.
+            msg = "API rejected a freshly issued access token (401)"
+            raise CatGenieApiClientError(msg) from exception
+        except CatGenieApiClientError:
+            raise
         except TimeoutError as exception:
             msg = f"Timeout error fetching information - {exception}"
             raise CatGenieApiClientCommunicationError(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -12,8 +13,18 @@ from .api import (
     CatGenieApiClient,
     CatGenieApiClientAuthenticationError,
     CatGenieApiClientError,
+    CatGenieApiClientForbiddenError,
 )
-from .const import CLEAN_CYCLE_SECONDS, CONF_SECRET, DOMAIN, LOGGER
+from .const import (
+    CLEAN_CYCLE_SECONDS,
+    CONF_SECRET,
+    DOMAIN,
+    LOCKOUT_RETRY_INTERVAL,
+    LOGGER,
+    NOTIFICATION_INTERVAL,
+    SCAN_INTERVAL_ACTIVE,
+    SCAN_INTERVAL_IDLE,
+)
 from .data import DeviceData, FirmwareUpdate, Notification
 
 if TYPE_CHECKING:
@@ -21,6 +32,10 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 type CatGenieConfigEntry = ConfigEntry[CatGenieCoordinator]
+
+# Polls are not perfectly periodic; treat the feed as due slightly early so it
+# is not pushed out by a whole extra poll.
+_NOTIFICATION_SLACK = timedelta(seconds=5)
 
 
 class UnknownError(Exception):
@@ -49,11 +64,12 @@ class CatGenieCoordinator(DataUpdateCoordinator[DeviceData]):
             logger=LOGGER,
             config_entry=config_entry,
             name=DOMAIN,
-            update_interval=timedelta(seconds=30),
+            update_interval=SCAN_INTERVAL_IDLE,
             always_update=True,
         )
         self.client = client
         self.notifications: list[Notification] = []
+        self._notifications_fetched: float | None = None
         self.pending_firmware_update: FirmwareUpdate | None = None
         # Assumed full-cycle length used to estimate remaining/finish time from
         # the device's progress %. Adjustable via the "Run time" number entity.
@@ -62,13 +78,23 @@ class CatGenieCoordinator(DataUpdateCoordinator[DeviceData]):
     async def _async_update_data(self) -> DeviceData:
         """Update data via library."""
         try:
-            if not self.client.has_access_token():
-                await self.client.async_refresh_token()
             result = await self.client.async_get_first_device()
             await self._async_update_notifications()
             data = DeviceData.from_dict(result)
         except CatGenieApiClientAuthenticationError as exception:
+            # Only raised when the backend rejected the refresh token itself.
             raise ConfigEntryAuthFailed(exception) from exception
+        except CatGenieApiClientForbiddenError as exception:
+            # The credentials are fine but the cloud is refusing us for now.
+            # Starting a re-auth here would stop polling for good, so back off
+            # and keep probing: the entities recover once the block lifts.
+            self.update_interval = LOCKOUT_RETRY_INTERVAL
+            msg = (
+                f"{exception}. This is a temporary server-side block, not a "
+                f"login problem ({self.client.request_stats}); retrying every "
+                f"{LOCKOUT_RETRY_INTERVAL.total_seconds() / 60:.0f} minutes"
+            )
+            raise UpdateFailed(msg) from exception
         except CatGenieApiClientError as exception:
             raise UpdateFailed(exception) from exception
         except Exception as exception:
@@ -81,15 +107,33 @@ class CatGenieCoordinator(DataUpdateCoordinator[DeviceData]):
                 data={**self.config_entry.data, CONF_SECRET: new_secret},
             )
 
+        # Follow a running cycle closely; an idle device changes rarely.
+        self.update_interval = (
+            SCAN_INTERVAL_ACTIVE
+            if data.operation_status.state > 0
+            else SCAN_INTERVAL_IDLE
+        )
         return data
 
     async def _async_update_notifications(self) -> None:
-        """Refresh the push-notification feed (best effort, non-fatal)."""
+        """Refresh the push-notification feed (best effort, non-fatal).
+
+        The feed is fetched less often than the device state to keep the
+        request volume down.
+        """
+        now = time.monotonic()
+        due = NOTIFICATION_INTERVAL - _NOTIFICATION_SLACK
+        if (
+            self._notifications_fetched is not None
+            and now - self._notifications_fetched < due.total_seconds()
+        ):
+            return
         try:
             raw = await self.client.async_get_notifications()
         except CatGenieApiClientError as exception:
             LOGGER.debug("Could not fetch notifications: %s", exception)
             return
+        self._notifications_fetched = now
         self.notifications = [Notification.from_dict(item) for item in raw]
         self.pending_firmware_update = next(
             (n.firmware_update for n in self.notifications if n.firmware_update),
