@@ -1,0 +1,25 @@
+name: Tests
+
+# Runs on every change so a failure shows up before a version is tagged, and is
+# called by release.yaml to gate the release itself.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    name: Pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install test dependencies
+        run: python -m pip install pytest-homeassistant-custom-component
+      - name: Run tests
+        run: python -m pytest tests

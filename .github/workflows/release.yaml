@@ -11,16 +11,7 @@ on:
 jobs:
   test:
     name: Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - name: Install test dependencies
-        run: python -m pip install pytest-homeassistant-custom-component
-      - name: Run tests
-        run: python -m pytest tests
+    uses: ./.github/workflows/tests.yaml
 
   release:
     name: Publish release
@@ -30,6 +21,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          # Full history: the release notes list the commits since the last tag.
+          fetch-depth: 0
       - name: Check the tag matches the manifest version
         run: |
           version="$(jq -r .version custom_components/petnovations/manifest.json)"
@@ -37,11 +31,24 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} does not match manifest version ${version}"
             exit 1
           fi
+      - name: Write the release notes
+        # GitHub's generated notes only list pull requests, which leaves them
+        # empty for commits pushed straight to main. List the commits instead;
+        # Home Assistant shows this text when it offers the update.
+        run: |
+          previous="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+          git log --no-merges --pretty='- %s' "${previous:+${previous}..}HEAD" \
+            | grep -v '^- Bump to ' > notes.md || true
+          if [ -n "${previous}" ]; then
+            printf '\n**Full changelog**: %s/%s/compare/%s...%s\n' \
+              "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${previous}" "${GITHUB_REF_NAME}" >> notes.md
+          fi
+          cat notes.md
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "${GITHUB_REF_NAME}"
           --title "${GITHUB_REF_NAME}"
-          --generate-notes
+          --notes-file notes.md
           --verify-tag
